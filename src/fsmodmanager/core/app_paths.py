@@ -11,3 +11,4 @@ from platformdirs import user_data_dir
 APP_NAME = "FSModManager"
 DATA_DIR = Path(user_data_dir(APP_NAME))
 LOG_FILE = DATA_DIR / "fsmodmanager.log"
+UPDATE_CACHE_FILE = DATA_DIR / "modhub_cache.json"

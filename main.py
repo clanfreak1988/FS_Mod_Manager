@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from fsmodmanager.core.app_paths import DATA_DIR, LOG_FILE
+from fsmodmanager.core.app_paths import DATA_DIR, LOG_FILE, UPDATE_CACHE_FILE
 from fsmodmanager.core.service.collection_service import CollectionService
 from fsmodmanager.core.service.config_service import ConfigService
 from fsmodmanager.core.service.export_service import ExportService
@@ -12,6 +12,7 @@ from fsmodmanager.core.service.folder_move_service import FolderMoveService
 from fsmodmanager.core.service.link_service import LinkService
 from fsmodmanager.core.service.mod_rename_service import ModRenameService
 from fsmodmanager.core.service.settings_service import SettingsService
+from fsmodmanager.core.service.update_check_service import UpdateCheckService
 from fsmodmanager.gui.icon import app_icon
 from fsmodmanager.gui.main_window import MainWindow
 from fsmodmanager.gui.theme import apply_theme
@@ -87,6 +88,7 @@ def main() -> None:
         folder_move_service=FolderMoveService(),
         export_service=ExportService(),
         mod_rename_service=ModRenameService(),
+        update_check_service=UpdateCheckService(cache_file=UPDATE_CACHE_FILE),
         configs_dir_factory=_configs_dir,
     )
 

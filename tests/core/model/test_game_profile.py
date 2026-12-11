@@ -135,3 +135,20 @@ class TestApplyAndSync:
         restored = Settings.from_json(s.to_json())
         assert restored.profile_names == ["FS25", "FS22"]
         assert restored.active_profile == "FS25"
+
+
+class TestModhubTitle:
+    def test_fs25_folder_gives_fs2025(self) -> None:
+        p = GameProfile("FS25", "/x/My Games/FarmingSimulator2025/mods", "/c", "/s")
+        assert p.modhub_title == "fs2025"
+
+    def test_unsupported_year_gives_none(self) -> None:
+        p = GameProfile("FS22", "/x/My Games/FarmingSimulator2022/mods", "/c", "/s")
+        assert p.modhub_title is None
+
+    def test_unrecognised_folders_give_none(self) -> None:
+        assert GameProfile("x", "/a", "/b", "/c").modhub_title is None
+
+    def test_any_of_the_folders_can_carry_the_version(self) -> None:
+        p = GameProfile("x", "/a", "/b", "/home/u/FarmingSimulator2025")
+        assert p.modhub_title == "fs2025"

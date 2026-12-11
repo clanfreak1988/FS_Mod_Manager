@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 
 from fsmodmanager.core.model.mod import Mod
 from fsmodmanager.core.model.mod_category import GROUPS, group_for_mod
+from fsmodmanager.core.model.update_info import UpdateInfo
 from fsmodmanager.core.parser.dds_converter import convert_icon
 
 # ── constants ────────────────────────────────────────────────────────────────
@@ -55,6 +56,8 @@ _MIME_TYPE = "application/x-fsmod-filenames"
 _HIGHLIGHT_ROLE = Qt.ItemDataRole.UserRole + 1
 _GROUP_ROLE = Qt.ItemDataRole.UserRole + 2   # GroupHeader for header rows, else None
 _ICON_PENDING_ROLE = Qt.ItemDataRole.UserRole + 3   # True while the icon is still loading
+_UPDATE_ROLE = Qt.ItemDataRole.UserRole + 4   # UpdateInfo if the Modhub has a newer version, else None
+_UPDATE_COLOR = QColor("#e65100")             # deep orange – readable on light and dark rows
 _NEW_MOD_COLOR  = QColor("#c8e6c9")   # light green
 _MAP_MOD_COLOR  = QColor("#ffe0b2")   # light amber – mods with <maps> in modDesc.xml
 _INVALID_NAME_COLOR = QColor("#ffcdd2")  # light red – filename FS itself would reject
@@ -205,6 +208,9 @@ class ModListModel(QAbstractListModel):
         # Icons load on a small worker pool: doing it inside data() froze the
         # UI for ~50 ms per mod the first time a group was shown.
         self._icon_pending: set[str] = set()
+        # Modhub lookups by filename; kept across set_mods() so a mod moved
+        # between the two lists keeps its update marker.
+        self._updates: dict[str, UpdateInfo] = {}
         self._icon_signals = _IconSignals()
         self._icon_signals.loaded.connect(self._on_icon_loaded)
         self._icon_pool = QThreadPool(self)   # child: waits for running tasks on delete
@@ -316,6 +322,20 @@ class ModListModel(QAbstractListModel):
                 rows.extend(mods)
         self._rows = rows
 
+    def set_update_info(self, updates: dict[str, UpdateInfo]) -> None:
+        """Replace the Modhub lookup results used to mark mods with an update."""
+        self._updates = dict(updates)
+        if self._rows:
+            self.dataChanged.emit(
+                self.index(0), self.index(len(self._rows) - 1),
+                [_UPDATE_ROLE, Qt.ItemDataRole.ToolTipRole],
+            )
+
+    def update_for(self, mod: Mod) -> UpdateInfo | None:
+        """Modhub info for `mod`, if the Modhub has a newer version of it."""
+        info = self._updates.get(mod.filename)
+        return info if info is not None and info.has_update else None
+
     def set_highlighted(self, filenames: set[str]) -> None:
         """Mark filenames as newly added (shown with coloured background)."""
         self._highlighted = set(filenames)
@@ -352,13 +372,22 @@ class ModListModel(QAbstractListModel):
                         "Buchstaben, Ziffern und Unterstrich (_); das erste Zeichen "
                         "darf keine Ziffer sein."
                     )
+                lines = []
                 if mod.is_map:
-                    return "Karte (Map-Mod) – enthält <maps> in modDesc.xml"
-                return None
+                    lines.append("Karte (Map-Mod) – enthält <maps> in modDesc.xml")
+                update = self.update_for(mod)
+                if update is not None:
+                    lines.append(
+                        f"Update verfügbar: {update.local_version} → {update.remote_version} "
+                        "(Rechtsklick → Modhub-Seite öffnen)"
+                    )
+                return "\n".join(lines) or None
         if role == _HIGHLIGHT_ROLE:
             return mod.filename in self._highlighted
         if role == _ICON_PENDING_ROLE:
             return mod.filename in self._icon_pending
+        if role == _UPDATE_ROLE:
+            return self.update_for(mod)
         return None
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
@@ -589,6 +618,26 @@ class ModDelegate(QStyledItemDelegate):
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 mod.version,
             )
+        update: UpdateInfo | None = index.data(_UPDATE_ROLE)
+        if update is not None:
+            # "1.0.0.0  →  1.1.0.0  (Update)" – the new version in the accent colour.
+            offset = fm_meta.horizontalAdvance(mod.version + "   ") if mod.version else 0
+            marker_rect = version_rect.adjusted(offset, 0, 0, 0)
+            if not (option.state & QStyle.StateFlag.State_Selected):
+                painter.setPen(_UPDATE_COLOR)
+            painter.drawText(
+                marker_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fm_meta.elidedText(
+                    f"→ {update.remote_version}  (Update)", Qt.TextElideMode.ElideRight,
+                    max(marker_rect.width(), 0),
+                ),
+            )
+            # restore the grey meta colour for the filename line below
+            painter.setPen(
+                option.palette.highlightedText().color()
+                if option.state & QStyle.StateFlag.State_Selected else QColor(100, 100, 100)
+            )
         painter.drawText(
             filename_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -667,6 +716,10 @@ class ModListWidget(QListView):
     def set_mods(self, mods: list[Mod]) -> None:
         self._all_mods = list(mods)
         self._apply_filter()
+
+    def set_update_info(self, updates: dict[str, UpdateInfo]) -> None:
+        """Mark mods the Modhub has a newer version of (filename -> lookup result)."""
+        self._model.set_update_info(updates)
 
     def set_grouped(self, grouped: bool) -> None:
         """Switch between the flat list and the grouped, collapsible view."""

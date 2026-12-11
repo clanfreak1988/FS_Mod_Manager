@@ -674,3 +674,89 @@ class TestRapidHeaderClicks:
         # collapsed by the first click, expanded again by the second
         assert model.header_at(model.index(0)).collapsed is False
         assert model.rowCount() == 9
+
+
+# ── Modhub update markers ─────────────────────────────────────────────────────
+
+from fsmodmanager.core.model.update_info import UpdateInfo  # noqa: E402
+from fsmodmanager.gui.widgets.mod_list_widget import _UPDATE_ROLE  # noqa: E402
+
+
+def _upd(filename: str, local: str, remote: str, found: bool = True) -> UpdateInfo:
+    return UpdateInfo(filename, local, found, remote, "42", "fs2025")
+
+
+class TestUpdateMarkers:
+    def test_mod_with_newer_modhub_version_has_update_role_and_tooltip(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods([_mod("FS25_A.zip", version="1.0.0.0")])
+        model.set_update_info({"FS25_A.zip": _upd("FS25_A.zip", "1.0.0.0", "1.1.0.0")})
+        idx = model.index(0)
+        assert model.data(idx, _UPDATE_ROLE).remote_version == "1.1.0.0"
+        tip = model.data(idx, Qt.ItemDataRole.ToolTipRole)
+        assert "1.0.0.0 → 1.1.0.0" in tip and "Modhub" in tip
+
+    @pytest.mark.parametrize("info", [
+        _upd("FS25_A.zip", "1.0.0.0", "1.0.0.0"),                  # current
+        _upd("FS25_A.zip", "1.0.0.0", "", found=False),            # not on the Modhub
+    ])
+    def test_no_marker_without_a_newer_version(self, qtbot, info) -> None:
+        model = ModListModel()
+        model.set_mods([_mod("FS25_A.zip", version="1.0.0.0")])
+        model.set_update_info({"FS25_A.zip": info})
+        assert model.data(model.index(0), _UPDATE_ROLE) is None
+        assert model.data(model.index(0), Qt.ItemDataRole.ToolTipRole) is None
+
+    def test_update_tooltip_is_added_to_the_map_tooltip(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods([_mod("FS25_M.zip", is_map=True, version="1.0")])
+        model.set_update_info({"FS25_M.zip": _upd("FS25_M.zip", "1.0", "2.0")})
+        tip = model.data(model.index(0), Qt.ItemDataRole.ToolTipRole)
+        assert "Karte" in tip and "Update verfügbar" in tip
+
+    def test_invalid_name_tooltip_still_wins(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods([_mod("bad name.zip", version="1.0")])
+        model.set_update_info({"bad name.zip": _upd("bad name.zip", "1.0", "2.0")})
+        assert "Ungültiger Dateiname" in model.data(model.index(0), Qt.ItemDataRole.ToolTipRole)
+
+    def test_markers_survive_set_mods(self, qtbot) -> None:
+        """A mod moved to the other list is set again - its marker must stay."""
+        model = ModListModel()
+        model.set_update_info({"FS25_A.zip": _upd("FS25_A.zip", "1.0", "2.0")})
+        model.set_mods([_mod("FS25_A.zip", version="1.0")])
+        assert model.data(model.index(0), _UPDATE_ROLE) is not None
+
+    def test_set_update_info_repaints_rows(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods([_mod("FS25_A.zip", version="1.0")])
+        with qtbot.waitSignal(model.dataChanged, timeout=1000):
+            model.set_update_info({"FS25_A.zip": _upd("FS25_A.zip", "1.0", "2.0")})
+
+    def test_widget_passes_info_through_and_works_with_groups(self, qtbot) -> None:
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.set_grouped(True)
+        widget.set_mods([_cat_mod("FS25_T.zip", "Traktor", "tractorsM")])
+        widget.set_update_info({"FS25_T.zip": _upd("FS25_T.zip", "1", "2")})
+        model = widget.list_model
+        assert model.data(model.index(0), _UPDATE_ROLE) is None            # header row
+        assert model.data(model.index(1), _UPDATE_ROLE) is not None
+
+    def test_update_row_is_painted_with_the_accent_colour(self, qtbot) -> None:
+        from PySide6.QtGui import QColor
+
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.resize(420, 140)
+        widget.set_mods([_mod("FS25_A.zip", version="1.0.0.0")])
+        widget.set_update_info({"FS25_A.zip": _upd("FS25_A.zip", "1.0.0.0", "1.1.0.0")})
+        widget.show()
+        image = widget.grab().toImage()
+        orange = QColor("#e65100")
+        assert any(
+            abs(QColor(image.pixel(x, y)).red() - orange.red()) < 30
+            and abs(QColor(image.pixel(x, y)).green() - orange.green()) < 30
+            and abs(QColor(image.pixel(x, y)).blue() - orange.blue()) < 30
+            for x in range(image.width()) for y in range(image.height())
+        )

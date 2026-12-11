@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from fsmodmanager.core.model.configuration import Configuration
 from fsmodmanager.core.model.game_profile import GameProfile
 from fsmodmanager.core.model.mod import Mod, is_valid_mod_name, sanitize_mod_name
 from fsmodmanager.core.model.settings import Settings
+from fsmodmanager.core.model.update_info import UpdateInfo
 from fsmodmanager.core.parser.mod_parser import ModParseError, parse_mod
 from fsmodmanager.core.parser.savegame_parser import SavegameParseError, parse_savegame
 from fsmodmanager.core.service.collection_service import (
@@ -40,6 +42,7 @@ from fsmodmanager.core.service.folder_move_service import FolderMoveService
 from fsmodmanager.core.service.link_service import LinkError, LinkService
 from fsmodmanager.core.service.mod_rename_service import ModRenameService
 from fsmodmanager.core.service.settings_service import SettingsService
+from fsmodmanager.core.service.update_check_service import ModhubError, UpdateCheckService
 
 
 class MainViewModel(QObject):
@@ -70,6 +73,11 @@ class MainViewModel(QObject):
         User-facing error message; GUI shows a dialog.
     warning_occurred(str)
         User-facing warning message; GUI shows a warning dialog.
+    update_results_changed(dict)
+        filename -> UpdateInfo for every mod of the collection; emitted from
+        the cache on initialize() and again when an update check finishes.
+    update_check_running_changed(bool)
+        An update check started (True) or ended (False).
     """
 
     available_mods_changed = Signal(list)   # list[Mod]
@@ -83,6 +91,13 @@ class MainViewModel(QObject):
     status_changed = Signal(str)
     error_occurred = Signal(str)
     warning_occurred = Signal(str)
+    update_results_changed = Signal(dict)   # dict[str, UpdateInfo]
+    update_check_running_changed = Signal(bool)
+
+    # Worker thread -> GUI thread hand-over (emitting a signal from a Python
+    # thread delivers it queued to the receiver's thread).
+    _update_progress = Signal(int, int)
+    _update_finished = Signal(object, str)   # dict[str, UpdateInfo] | None, error text
 
     def __init__(
         self,
@@ -93,6 +108,7 @@ class MainViewModel(QObject):
         folder_move_service: FolderMoveService | None = None,
         export_service: ExportService | None = None,
         mod_rename_service: ModRenameService | None = None,
+        update_check_service: UpdateCheckService | None = None,
         configs_dir_factory: Callable[[Settings], Path] | None = None,
         parent: QObject | None = None,
     ) -> None:
@@ -105,6 +121,13 @@ class MainViewModel(QObject):
         self._folder_move_svc = folder_move_service or FolderMoveService()
         self._export_svc = export_service or ExportService()
         self._rename_svc = mod_rename_service or ModRenameService()
+        # None = update checking is not available (no network code is reachable).
+        self._update_svc = update_check_service
+        self._update_results: dict[str, UpdateInfo] = {}
+        self._update_cancel: threading.Event | None = None
+        self._update_game: str | None = None   # Modhub title the running check was started for
+        self._update_progress.connect(self._on_update_progress)
+        self._update_finished.connect(self._on_update_finished)
 
         self._settings: Settings | None = None
         self._available_mods: list[Mod] = []
@@ -159,6 +182,111 @@ class MainViewModel(QObject):
 
         self._collect_new_mods()
         self._load_mods_from_collection()
+        self._publish_cached_updates()
+
+    # ------------------------------------------------------------------
+    # Update check (Modhub)
+    # ------------------------------------------------------------------
+
+    @property
+    def update_results(self) -> dict[str, UpdateInfo]:
+        return dict(self._update_results)
+
+    @property
+    def update_check_running(self) -> bool:
+        return self._update_cancel is not None
+
+    def _modhub_game(self) -> str | None:
+        """Modhub title of the active profile, None if it isn't supported."""
+        if self._settings is None:
+            return None
+        return self._settings.active_game_profile.modhub_title
+
+    @property
+    def can_check_updates(self) -> bool:
+        return self._update_svc is not None and self._modhub_game() is not None
+
+    def _publish_cached_updates(self) -> None:
+        """Show what earlier checks found - no network involved."""
+        game = self._modhub_game()
+        if self._update_svc is None or game is None:
+            self._update_results = {}
+        else:
+            self._update_results = self._update_svc.cached_results(
+                self._available_mods + self._selected_mods, game
+            )
+        self.update_results_changed.emit(dict(self._update_results))
+
+    def check_for_updates(self) -> None:
+        """Ask the Modhub about every mod in the collection, in the background."""
+        if self._update_svc is None or self.update_check_running:
+            return
+        game = self._modhub_game()
+        if game is None:
+            self.warning_occurred.emit(
+                "Die Update-Prüfung unterstützt nur den Farming Simulator 25. "
+                "Die aktive Spielversion wird nicht erkannt oder nicht unterstützt."
+            )
+            return
+        mods = self._available_mods + self._selected_mods
+        if not mods:
+            self.status_changed.emit("Keine Mods zum Prüfen vorhanden")
+            return
+
+        cancel = threading.Event()
+        self._update_cancel = cancel
+        self._update_game = game
+        service = self._update_svc
+        self.update_check_running_changed.emit(True)
+        self.status_changed.emit(f"Update-Prüfung: 0/{len(mods)}")
+
+        def work() -> None:
+            try:
+                results = service.check(
+                    mods, game,
+                    progress=self._update_progress.emit,
+                    should_cancel=cancel.is_set,
+                )
+                self._update_finished.emit(results, "")
+            except ModhubError as exc:
+                # What was learned before the failure is cached; show it.
+                self._update_finished.emit(service.cached_results(mods, game), str(exc))
+            except Exception as exc:  # noqa: BLE001 - never leave the UI waiting
+                log.exception("Update check crashed")
+                self._update_finished.emit(None, f"Update-Prüfung fehlgeschlagen: {exc}")
+
+        # Daemon: a check still waiting on the network must not keep the app
+        # from exiting.
+        threading.Thread(target=work, name="modhub-update-check", daemon=True).start()
+
+    def cancel_update_check(self) -> None:
+        if self._update_cancel is not None:
+            self._update_cancel.set()
+
+    def _on_update_progress(self, done: int, total: int) -> None:
+        if self.update_check_running:
+            self.status_changed.emit(f"Update-Prüfung: {done}/{total}")
+
+    def _on_update_finished(self, results: object, error: str) -> None:
+        cancelled = self._update_cancel is not None and self._update_cancel.is_set()
+        game = self._update_game
+        self._update_cancel = None
+        self._update_game = None
+        self.update_check_running_changed.emit(False)
+
+        if error:
+            self.error_occurred.emit(error)
+        # The profile may have been switched while the check ran.
+        if isinstance(results, dict) and game == self._modhub_game():
+            self._update_results = results
+            self.update_results_changed.emit(dict(results))
+            updates = sum(1 for r in results.values() if r.has_update)
+            if not error:
+                prefix = "Update-Prüfung abgebrochen" if cancelled else "Update-Prüfung abgeschlossen"
+                self.status_changed.emit(
+                    f"{prefix}: {updates} Update(s) verfügbar" if updates
+                    else f"{prefix}: alle gefundenen Mods sind aktuell"
+                )
 
     # ------------------------------------------------------------------
     # Configuration management

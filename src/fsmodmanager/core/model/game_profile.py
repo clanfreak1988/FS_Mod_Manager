@@ -25,6 +25,11 @@ _FS_DIR_RE = re.compile(r"^FarmingSimulator(\d{2})(\d{2})$", re.IGNORECASE)
 
 DEFAULT_PROFILE_NAME = "Standard"
 
+# Game years whose Modhub pages the update check is known to read. Others
+# (e.g. FS22) are probably the same layout, but nobody has checked.
+_MODHUB_YEARS = {"2025"}
+_FS_YEAR_RE = re.compile(r"FarmingSimulator(\d{4})", re.IGNORECASE)
+
 
 def derive_profile_name(game_home: str) -> str:
     """Suggest a profile name from a game-home path.
@@ -48,6 +53,18 @@ class GameProfile:
     savegame_path: str
     savegames_read: bool = False
     active_modpack: str = ""
+
+    @property
+    def modhub_title(self) -> str | None:
+        """Modhub's name for this game ("fs2025"), or None if the update check
+        doesn't support it. Read from the folder names - a profile has no
+        explicit game-version field."""
+        for folder in (self.source_mod_folder, self.mod_collection_folder, self.savegame_path):
+            match = _FS_YEAR_RE.search(folder)
+            if match:
+                year = match.group(1)
+                return f"fs{year}" if year in _MODHUB_YEARS else None
+        return None
 
     def to_dict(self) -> dict:
         return {

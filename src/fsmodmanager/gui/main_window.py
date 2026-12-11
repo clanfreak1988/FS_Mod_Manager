@@ -65,6 +65,13 @@ from fsmodmanager.gui.widgets.mod_list_widget import ModListWidget
 class MainWindow(QMainWindow):
     """Primary application window wired to MainViewModel."""
 
+    _UPDATES_TOOLTIP = (
+        "Fragt für alle Mods die Modhub-Seite auf farming-simulator.com ab und "
+        "markiert Mods mit neuerer Version. Dabei werden Mod-Titel und "
+        "Dateiname an die Webseite gesendet. Dauert bei vielen Mods einige "
+        "Minuten, läuft im Hintergrund und lässt sich abbrechen."
+    )
+
     def __init__(self, view_model: MainViewModel, parent=None) -> None:
         super().__init__(parent)
         self._vm = view_model
@@ -204,6 +211,8 @@ class MainWindow(QMainWindow):
         self._btn_activate = QPushButton("Aktivieren")
         self._btn_save = QPushButton("Speichern")
         self._btn_export = QPushButton("Als ZIP exportieren")
+        self._btn_updates = QPushButton("Updates prüfen")
+        self._btn_updates.setToolTip(self._UPDATES_TOOLTIP)
         self._btn_export.setToolTip(
             "Alle Mods aus der Spalte 'Ausgewählt' in eine einzelne ZIP-Datei "
             "packen, um sie einfacher zu teilen."
@@ -214,6 +223,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self._btn_activate)
         bar.addWidget(self._btn_save)
         bar.addWidget(self._btn_export)
+        bar.addWidget(self._btn_updates)
 
         bar.addSpacing(12)
         bar.addWidget(QLabel("Ansicht:"))
@@ -248,6 +258,8 @@ class MainWindow(QMainWindow):
         vm.new_mods_detected.connect(self._on_new_mods_detected)
         vm.profiles_changed.connect(self._on_profiles_changed)
         vm.active_profile_changed.connect(self._on_profiles_changed)
+        vm.update_results_changed.connect(self._on_update_results_changed)
+        vm.update_check_running_changed.connect(self._on_update_check_running_changed)
         self._btn_reload.clicked.connect(self._vm.reload)
 
         # ── Config-bar buttons ────────────────────────────────────────────────
@@ -293,6 +305,7 @@ class MainWindow(QMainWindow):
         self._btn_save.clicked.connect(self._vm.save_config)
         self._btn_export.clicked.connect(self._on_export)
         self._sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+        self._btn_updates.clicked.connect(self._on_updates_clicked)
 
     # ── slots: ViewModel → UI ─────────────────────────────────────────────────
 
@@ -590,6 +603,35 @@ class MainWindow(QMainWindow):
         if name:
             self._vm.select_config(name)
 
+    # ── slots: Modhub update check ────────────────────────────────────────────
+
+    @Slot()
+    def _on_updates_clicked(self) -> None:
+        if self._vm.update_check_running:
+            self._vm.cancel_update_check()
+            self._btn_updates.setEnabled(False)   # until the worker has stopped
+        else:
+            self._vm.check_for_updates()
+
+    @Slot(dict)
+    def _on_update_results_changed(self, results: dict) -> None:
+        self._available_list.set_update_info(results)
+        self._selected_list.set_update_info(results)
+        self._refresh_update_button()
+
+    @Slot(bool)
+    def _on_update_check_running_changed(self, running: bool) -> None:
+        self._refresh_update_button()
+
+    def _refresh_update_button(self) -> None:
+        running = self._vm.update_check_running
+        self._btn_updates.setText("Abbrechen" if running else "Updates prüfen")
+        self._btn_updates.setEnabled(running or self._vm.can_check_updates)
+        self._btn_updates.setToolTip(
+            self._UPDATES_TOOLTIP if running or self._vm.can_check_updates
+            else "Die Update-Prüfung gibt es nur für den Farming Simulator 25."
+        )
+
     # ── slots: list view mode ─────────────────────────────────────────────────
 
     @Slot(int)
@@ -873,6 +915,13 @@ class MainWindow(QMainWindow):
         menu's contents without invoking the real (blocking, unpatchable in
         PySide6) QMenu.exec()."""
         menu = QMenu(self)
+        info = self._vm.update_results.get(mod.filename)
+        if info is not None and info.url:
+            label = (
+                f"Update auf {info.remote_version} – Modhub-Seite öffnen"
+                if info.has_update else "Modhub-Seite öffnen"
+            )
+            menu.addAction(label, lambda url=info.url: QDesktopServices.openUrl(QUrl(url)))
         if mod.has_invalid_name:
             menu.addAction("Datei richtig benennen…", lambda: self._on_rename_mod(mod))
         menu.addAction("Löschen…", lambda: self._on_delete_mod(mod))
@@ -960,6 +1009,7 @@ class MainWindow(QMainWindow):
         newly collected mods.
         """
         self._sync_sort_combo_from_settings()
+        self._refresh_update_button()
 
         # One-time prompt per profile: import all savegames as configs
         if self._vm.settings and not self._vm.settings.savegames_read:
