@@ -17,3 +17,6 @@ MIGRATION_PLAN.md
 
 # Integration test fixtures – echte Mod-ZIPs, nicht committen (Copyright + Dateigröße)
 tests/integration/fixtures/
+
+# Modhub prototype: cached HTML responses
+prototypes/.cache/
