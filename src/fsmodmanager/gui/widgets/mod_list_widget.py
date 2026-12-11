@@ -1,15 +1,18 @@
 """Mod list widget: model, delegate, and view.
 
 ModListModel  – QAbstractListModel backed by list[Mod], with lazy icon loading
-               and drag-and-drop support (MoveAction, custom MIME type).
+               and drag-and-drop support (MoveAction, custom MIME type). Can
+               show the mods flat or grouped by category, with one collapsible
+               header row per group.
 ModDelegate   – QStyledItemDelegate: icon (64 px) left, title/author/version/
-               filename right.
+               filename right; slim header rows for groups.
 ModListWidget – QListView preconfigured with the model and delegate.
 """
 from __future__ import annotations
 
 import io
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +21,23 @@ from PySide6.QtCore import (
     QByteArray,
     QMimeData,
     QModelIndex,
+    QObject,
     QRect,
+    QRunnable,
     QSize,
     Qt,
+    QThreadPool,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QKeyEvent,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QListView,
     QStyle,
@@ -32,12 +46,15 @@ from PySide6.QtWidgets import (
 )
 
 from fsmodmanager.core.model.mod import Mod
+from fsmodmanager.core.model.mod_category import GROUPS, group_for_mod
 from fsmodmanager.core.parser.dds_converter import convert_icon
 
 # ── constants ────────────────────────────────────────────────────────────────
 
 _MIME_TYPE = "application/x-fsmod-filenames"
 _HIGHLIGHT_ROLE = Qt.ItemDataRole.UserRole + 1
+_GROUP_ROLE = Qt.ItemDataRole.UserRole + 2   # GroupHeader for header rows, else None
+_ICON_PENDING_ROLE = Qt.ItemDataRole.UserRole + 3   # True while the icon is still loading
 _NEW_MOD_COLOR  = QColor("#c8e6c9")   # light green
 _MAP_MOD_COLOR  = QColor("#ffe0b2")   # light amber – mods with <maps> in modDesc.xml
 _INVALID_NAME_COLOR = QColor("#ffcdd2")  # light red – filename FS itself would reject
@@ -45,6 +62,7 @@ _ICON_SIZE = 64
 _PADDING = 6                           # px between icon and text column
 _TEXT_LEFT = _ICON_SIZE + _PADDING * 2
 _ROW_VPAD = 8                          # vertical padding above/below the row content
+_HEADER_VPAD = 10                      # vertical padding of a group header row
 
 
 # ── icon loading (called lazily from the model) ───────────────────────────────
@@ -89,8 +107,13 @@ def _resolve_icon_entry(names: list[str], icon_filename: str) -> str | None:
     return None
 
 
-def _load_pixmap(mod: Mod, collection_dir: Path) -> QPixmap | None:
-    """Open the mod ZIP, extract the icon, convert it, return a scaled QPixmap."""
+def _load_image(mod: Mod, collection_dir: Path) -> QImage | None:
+    """Open the mod ZIP, extract the icon, convert it, return a scaled QImage.
+
+    Runs on a worker thread (opening the ZIP and decoding a DDS takes tens of
+    milliseconds per mod), hence QImage: unlike QPixmap it may be created and
+    scaled outside the GUI thread.
+    """
     if not mod.icon_filename:
         return None
     zip_path = collection_dir / mod.filename
@@ -116,8 +139,7 @@ def _load_pixmap(mod: Mod, collection_dir: Path) -> QPixmap | None:
         qimg = QImage.fromData(QByteArray(buf.getvalue()))
         if qimg.isNull():
             return None
-        pixmap = QPixmap.fromImage(qimg)
-        return pixmap.scaled(
+        return qimg.scaled(
             _ICON_SIZE,
             _ICON_SIZE,
             Qt.AspectRatioMode.KeepAspectRatio,
@@ -127,7 +149,35 @@ def _load_pixmap(mod: Mod, collection_dir: Path) -> QPixmap | None:
         return None
 
 
+class _IconSignals(QObject):
+    """Carries a finished icon from a worker thread to the model (GUI thread)."""
+
+    loaded = Signal(str, str, object)   # collection dir, mod filename, QImage | None
+
+
+class _IconTask(QRunnable):
+    def __init__(self, mod: Mod, collection_dir: Path, signals: _IconSignals) -> None:
+        super().__init__()
+        self._mod = mod
+        self._dir = collection_dir
+        self._signals = signals
+
+    def run(self) -> None:
+        image = _load_image(self._mod, self._dir)
+        self._signals.loaded.emit(str(self._dir), self._mod.filename, image)
+
+
 # ── model ─────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class GroupHeader:
+    """A group's header row in grouped mode."""
+
+    key: str
+    label: str
+    count: int          # mods of this group that match the current filter
+    collapsed: bool
+
 
 class ModListModel(QAbstractListModel):
     """List model for Mod objects with lazy icon loading and drag-and-drop.
@@ -144,6 +194,21 @@ class ModListModel(QAbstractListModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._mods: list[Mod] = []
+        # What the view actually shows: the mods themselves when flat; in
+        # grouped mode a GroupHeader before each group's mods (a collapsed
+        # group contributes only its header).
+        self._rows: list[Mod | GroupHeader] = []
+        self._grouped = False
+        self._expand_all = False
+        self._collapsed: set[str] = set()   # group keys; survives set_mods()
+        self._group_mods: dict[str, list[Mod]] = {}
+        # Icons load on a small worker pool: doing it inside data() froze the
+        # UI for ~50 ms per mod the first time a group was shown.
+        self._icon_pending: set[str] = set()
+        self._icon_signals = _IconSignals()
+        self._icon_signals.loaded.connect(self._on_icon_loaded)
+        self._icon_pool = QThreadPool(self)   # child: waits for running tasks on delete
+        self._icon_pool.setMaxThreadCount(min(4, max(2, QThreadPool.globalInstance().maxThreadCount())))
         self._icon_cache: dict[str, QPixmap | None] = {}
         self._collection_dir: Path | None = None
         self._highlighted: set[str] = set()
@@ -153,20 +218,103 @@ class ModListModel(QAbstractListModel):
     def set_collection_dir(self, path: Path | None) -> None:
         self._collection_dir = path
         self._icon_cache.clear()
+        self._icon_pending.clear()    # results for the old folder are dropped on arrival
         self.layoutChanged.emit()
 
-    def set_mods(self, mods: list[Mod]) -> None:
+    def set_mods(
+        self,
+        mods: list[Mod],
+        grouped: bool = False,
+        expand_all: bool = False,
+    ) -> None:
+        """Replace the shown mods.
+
+        grouped    – group by category (groups in a fixed order, mods within
+                     a group sorted by title) instead of keeping `mods` as is.
+        expand_all – show every group expanded without touching the user's
+                     collapsed set (used while a search filter is active, so
+                     a match can't hide inside a collapsed group).
+        """
         self.beginResetModel()
         self._mods = list(mods)
+        self._grouped = grouped
+        self._expand_all = expand_all
+        self._rebuild_rows()
         self.endResetModel()
 
     def mods(self) -> list[Mod]:
         return list(self._mods)
 
     def mod_at(self, index: QModelIndex) -> Mod | None:
-        if index.isValid() and 0 <= index.row() < len(self._mods):
-            return self._mods[index.row()]
+        if index.isValid() and 0 <= index.row() < len(self._rows):
+            row = self._rows[index.row()]
+            if isinstance(row, Mod):
+                return row
         return None
+
+    def header_at(self, index: QModelIndex) -> GroupHeader | None:
+        if index.isValid() and 0 <= index.row() < len(self._rows):
+            row = self._rows[index.row()]
+            if isinstance(row, GroupHeader):
+                return row
+        return None
+
+    def toggle_group(self, key: str) -> None:
+        """Collapse/expand one group in place.
+
+        Inserts/removes just that group's rows instead of resetting the
+        model, so scroll position and the selection of other groups stay.
+        """
+        if not self._grouped or self._expand_all or key not in self._group_mods:
+            return
+        header_row = next(
+            (i for i, r in enumerate(self._rows)
+             if isinstance(r, GroupHeader) and r.key == key),
+            None,
+        )
+        if header_row is None:
+            return
+        mods = self._group_mods[key]
+        collapsing = key not in self._collapsed
+        first, last = header_row + 1, header_row + len(mods)
+        if collapsing:
+            self.beginRemoveRows(QModelIndex(), first, last)
+            self._collapsed.add(key)
+            del self._rows[first:last + 1]
+            self.endRemoveRows()
+        else:
+            self.beginInsertRows(QModelIndex(), first, last)
+            self._collapsed.discard(key)
+            self._rows[first:first] = mods
+            self.endInsertRows()
+        old = self._rows[header_row]
+        assert isinstance(old, GroupHeader)
+        self._rows[header_row] = GroupHeader(old.key, old.label, old.count, collapsing)
+        idx = self.index(header_row)
+        self.dataChanged.emit(idx, idx)
+
+    def _rebuild_rows(self) -> None:
+        self._group_mods = {}
+        if not self._grouped:
+            self._rows = list(self._mods)
+            return
+        buckets: dict[str, list[Mod]] = {g.key: [] for g in GROUPS}
+        for mod in self._mods:
+            buckets[group_for_mod(mod).key].append(mod)
+        rows: list[Mod | GroupHeader] = []
+        for group in GROUPS:
+            mods = sorted(
+                buckets[group.key],
+                key=lambda m: ((m.title or m.filename).casefold(), m.filename.casefold()),
+            )
+            if not mods:
+                continue
+            self._group_mods[group.key] = mods
+            collapsed = group.key in self._collapsed and not self._expand_all
+            rows.append(GroupHeader(group.key, group.label, len(mods), collapsed))
+            if not collapsed:
+                rows.extend(mods)
+        self._rows = rows
 
     def set_highlighted(self, filenames: set[str]) -> None:
         """Mark filenames as newly added (shown with coloured background)."""
@@ -176,12 +324,19 @@ class ModListModel(QAbstractListModel):
     # ── QAbstractListModel overrides ──────────────────────────────────────────
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008
-        return 0 if parent.isValid() else len(self._mods)
+        return 0 if parent.isValid() else len(self._rows)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if not index.isValid() or not (0 <= index.row() < len(self._mods)):
+        if not index.isValid() or not (0 <= index.row() < len(self._rows)):
             return None
-        mod = self._mods[index.row()]
+        row = self._rows[index.row()]
+        if isinstance(row, GroupHeader):
+            if role == Qt.ItemDataRole.DisplayRole:
+                return f"{row.label} ({row.count})"
+            if role == _GROUP_ROLE:
+                return row
+            return None
+        mod = row
         match role:
             case Qt.ItemDataRole.DisplayRole:
                 return mod.title or mod.filename
@@ -202,11 +357,15 @@ class ModListModel(QAbstractListModel):
                 return None
         if role == _HIGHLIGHT_ROLE:
             return mod.filename in self._highlighted
+        if role == _ICON_PENDING_ROLE:
+            return mod.filename in self._icon_pending
         return None
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
         base = super().flags(index)
         if index.isValid():
+            if self.header_at(index) is not None:
+                return base & ~Qt.ItemFlag.ItemIsDragEnabled   # selectable, not draggable
             return base | Qt.ItemFlag.ItemIsDragEnabled
         return base | Qt.ItemFlag.ItemIsDropEnabled
 
@@ -223,11 +382,7 @@ class ModListModel(QAbstractListModel):
 
     def mimeData(self, indexes: list[QModelIndex]) -> QMimeData:
         mime = QMimeData()
-        filenames = [
-            self._mods[i.row()].filename
-            for i in indexes
-            if i.isValid() and 0 <= i.row() < len(self._mods)
-        ]
+        filenames = [m.filename for m in map(self.mod_at, indexes) if m is not None]
         mime.setData(_MIME_TYPE, QByteArray("\n".join(filenames).encode()))
         return mime
 
@@ -250,12 +405,28 @@ class ModListModel(QAbstractListModel):
     # ── private helpers ────────────────────────────────────────────────────────
 
     def _cached_pixmap(self, mod: Mod) -> QPixmap | None:
-        if mod.filename not in self._icon_cache:
-            if self._collection_dir is not None:
-                self._icon_cache[mod.filename] = _load_pixmap(mod, self._collection_dir)
-            else:
-                return None
-        return self._icon_cache[mod.filename]
+        """The mod's icon if already loaded; otherwise None, and the load is
+        started in the background (the row repaints when it arrives)."""
+        if mod.filename in self._icon_cache:
+            return self._icon_cache[mod.filename]
+        if self._collection_dir is not None and mod.filename not in self._icon_pending:
+            self._icon_pending.add(mod.filename)
+            self._icon_pool.start(_IconTask(mod, self._collection_dir, self._icon_signals))
+        return None
+
+    def _on_icon_loaded(self, collection_dir: str, filename: str, image: object) -> None:
+        if self._collection_dir is None or str(self._collection_dir) != collection_dir:
+            return    # stale: the collection folder changed while this was loading
+        if filename not in self._icon_pending:
+            return
+        self._icon_pending.discard(filename)
+        self._icon_cache[filename] = (
+            QPixmap.fromImage(image) if isinstance(image, QImage) and not image.isNull() else None
+        )
+        for row, item in enumerate(self._rows):
+            if isinstance(item, Mod) and item.filename == filename:
+                idx = self.index(row)
+                self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole, _ICON_PENDING_ROLE])
 
 
 # ── delegate ──────────────────────────────────────────────────────────────────
@@ -267,8 +438,31 @@ class ModDelegate(QStyledItemDelegate):
     _META_FONT: QFont | None = None
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        if index.data(_GROUP_ROLE) is not None:
+            title_h = QFontMetrics(self._title_font(option)).height()
+            return QSize(option.rect.width(), title_h + _HEADER_VPAD)
         _, _, _, _, row_height = self._layout_metrics(option)
         return QSize(option.rect.width(), row_height)
+
+    def _paint_header(
+        self, painter: QPainter, option: QStyleOptionViewItem, header: GroupHeader
+    ) -> None:
+        r = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        if selected:
+            painter.fillRect(r, option.palette.highlight())
+            painter.setPen(option.palette.highlightedText().color())
+        else:
+            painter.fillRect(r, option.palette.mid())
+            painter.setPen(option.palette.windowText().color())
+        painter.setFont(self._title_font(option))
+        arrow = "▸" if header.collapsed else "▾"
+        text_rect = r.adjusted(_PADDING * 2, 0, -_PADDING, 0)
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"{arrow}  {header.label} ({header.count})",
+        )
 
     @classmethod
     def _layout_metrics(
@@ -295,6 +489,12 @@ class ModDelegate(QStyledItemDelegate):
         index: QModelIndex,
     ) -> None:
         painter.save()
+
+        header: GroupHeader | None = index.data(_GROUP_ROLE)
+        if header is not None:
+            self._paint_header(painter, option, header)
+            painter.restore()
+            return
 
         mod: Mod | None = index.data(Qt.ItemDataRole.UserRole)
 
@@ -335,10 +535,11 @@ class ModDelegate(QStyledItemDelegate):
             px_y = icon_rect.top() + (icon_rect.height() - pixmap.height()) // 2
             painter.drawPixmap(px_x, px_y, pixmap)
         else:
-            # Placeholder: grey box with "N/A"
+            # Placeholder: grey box, with "N/A" only once we know there is no icon
             painter.fillRect(icon_rect, QColor(200, 200, 200))
-            painter.setPen(QColor(120, 120, 120))
-            painter.drawText(icon_rect, Qt.AlignmentFlag.AlignCenter, "N/A")
+            if not index.data(_ICON_PENDING_ROLE):
+                painter.setPen(QColor(120, 120, 120))
+                painter.drawText(icon_rect, Qt.AlignmentFlag.AlignCenter, "N/A")
 
         # ── text column ───────────────────────────────────────────────────────
         text_left = r.left() + _TEXT_LEFT
@@ -425,6 +626,10 @@ class ModListWidget(QListView):
     contain the filter string (case-insensitive) are then shown.  The
     underlying model always reflects the *filtered* view; the complete list
     is kept in _all_mods so that set_filter() can re-apply at any time.
+
+    With set_grouped(True) the mods are shown under one collapsible header
+    per category group (click a header, or press Space/Enter/←/→ on it, to
+    collapse/expand). While a filter is active every group is shown expanded.
     """
 
     def __init__(self, parent=None) -> None:
@@ -444,6 +649,11 @@ class ModListWidget(QListView):
 
         self._all_mods: list[Mod] = []
         self._filter_text: str = ""
+        self._grouped = False
+        self.clicked.connect(self._on_clicked)
+        # Qt reports the second of two quick clicks as a double-click and then
+        # emits no clicked() for it - without this a header ignores it.
+        self.doubleClicked.connect(self._on_clicked)
 
     # ── convenience passthrough ───────────────────────────────────────────────
 
@@ -457,6 +667,15 @@ class ModListWidget(QListView):
     def set_mods(self, mods: list[Mod]) -> None:
         self._all_mods = list(mods)
         self._apply_filter()
+
+    def set_grouped(self, grouped: bool) -> None:
+        """Switch between the flat list and the grouped, collapsible view."""
+        self._grouped = grouped
+        self._apply_filter()
+
+    @property
+    def grouped(self) -> bool:
+        return self._grouped
 
     def set_filter(self, text: str) -> None:
         """Show only mods matching *text* in filename, title, or author."""
@@ -474,8 +693,11 @@ class ModListWidget(QListView):
     # ── private ───────────────────────────────────────────────────────────────
 
     def _apply_filter(self) -> None:
+        # Header rows have different heights than mod rows, which a view
+        # with uniform item sizes would flatten.
+        self.setUniformItemSizes(not self._grouped)
         if not self._filter_text:
-            self._model.set_mods(self._all_mods)
+            self._model.set_mods(self._all_mods, grouped=self._grouped)
             return
         lower = self._filter_text.lower()
         filtered = [
@@ -484,4 +706,20 @@ class ModListWidget(QListView):
             or lower in (m.title or "").lower()
             or lower in (m.author or "").lower()
         ]
-        self._model.set_mods(filtered)
+        self._model.set_mods(filtered, grouped=self._grouped, expand_all=True)
+
+    def _on_clicked(self, index: QModelIndex) -> None:
+        header = self._model.header_at(index)
+        if header is not None:
+            self._model.toggle_group(header.key)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        header = self._model.header_at(self.currentIndex())
+        if header is not None:
+            key = event.key()
+            toggles = {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter}
+            if key in toggles or (key == Qt.Key.Key_Left and not header.collapsed) \
+                    or (key == Qt.Key.Key_Right and header.collapsed):
+                self._model.toggle_group(header.key)
+                return
+        super().keyPressEvent(event)

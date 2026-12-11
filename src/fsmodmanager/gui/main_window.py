@@ -214,6 +214,17 @@ class MainWindow(QMainWindow):
         bar.addWidget(self._btn_activate)
         bar.addWidget(self._btn_save)
         bar.addWidget(self._btn_export)
+
+        bar.addSpacing(12)
+        bar.addWidget(QLabel("Ansicht:"))
+        self._sort_combo = QComboBox()
+        self._sort_combo.addItems(["Nach Name", "Nach Kategorie"])
+        self._sort_combo.setToolTip(
+            "Nach Name: eine alphabetische Liste.\n"
+            "Nach Kategorie: Mods gruppiert (Traktoren, Anhänger, Anbaugeräte, …), "
+            "Gruppen lassen sich per Klick ein- und ausklappen."
+        )
+        bar.addWidget(self._sort_combo)
         bar.addStretch()
 
         self._status_label = QLabel("Bereit")
@@ -281,6 +292,7 @@ class MainWindow(QMainWindow):
         self._btn_activate.clicked.connect(self._vm.activate_config)
         self._btn_save.clicked.connect(self._vm.save_config)
         self._btn_export.clicked.connect(self._on_export)
+        self._sort_combo.currentIndexChanged.connect(self._on_sort_changed)
 
     # ── slots: ViewModel → UI ─────────────────────────────────────────────────
 
@@ -577,6 +589,26 @@ class MainWindow(QMainWindow):
     def _on_combo_changed(self, name: str) -> None:
         if name:
             self._vm.select_config(name)
+
+    # ── slots: list view mode ─────────────────────────────────────────────────
+
+    @Slot(int)
+    def _on_sort_changed(self, index: int) -> None:
+        grouped = index == 1
+        self._available_list.set_grouped(grouped)
+        self._selected_list.set_grouped(grouped)
+        settings = self._vm.settings
+        if settings is not None and settings.group_mods != grouped:
+            s = copy.copy(settings)
+            s.group_mods = grouped
+            self._vm.save_settings(s)
+
+    def _sync_sort_combo_from_settings(self) -> None:
+        """Show the persisted view mode (settings only exist after initialize())."""
+        settings = self._vm.settings
+        index = 1 if settings is not None and settings.group_mods else 0
+        if index != self._sort_combo.currentIndex():
+            self._sort_combo.setCurrentIndex(index)   # fires _on_sort_changed (no-op save)
 
     # ── slots: move buttons ───────────────────────────────────────────────────
 
@@ -927,6 +959,8 @@ class MainWindow(QMainWindow):
         own one-time import prompt and its mods folder its own batch of
         newly collected mods.
         """
+        self._sync_sort_combo_from_settings()
+
         # One-time prompt per profile: import all savegames as configs
         if self._vm.settings and not self._vm.settings.savegames_read:
             reply = QMessageBox.question(

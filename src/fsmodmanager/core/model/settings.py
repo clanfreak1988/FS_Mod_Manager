@@ -37,6 +37,7 @@ class Settings:
     theme: str = "system"         # new, no Java equivalent – "system" | "light" | "dark"
     profiles: list[GameProfile] = field(default_factory=list)
     active_profile: str = ""
+    group_mods: bool = False      # new, no Java equivalent – mod lists grouped by category
 
     def __post_init__(self) -> None:
         if not self.profiles:
@@ -119,6 +120,7 @@ class Settings:
             "theme": self.theme,
             "profiles": [p.to_dict() for p in self.profiles],
             "active_profile": self.active_profile,
+            "group_mods": self.group_mods,
         }
 
     def to_json(self) -> str:
@@ -138,6 +140,7 @@ class Settings:
             theme=data.get("theme", "system"),
             profiles=[GameProfile.from_dict(p) for p in data.get("profiles", [])],
             active_profile=data.get("active_profile", ""),
+            group_mods=bool(data.get("group_mods", False)),
         )
 
     @classmethod

@@ -29,7 +29,17 @@ class TestSettingsSerialization:
             "theme",
             "profiles",
             "active_profile",
+            "group_mods",
         }
+
+    def test_group_mods_defaults_to_false_for_old_files(self, sample_settings: Settings) -> None:
+        d = sample_settings.to_dict()
+        del d["group_mods"]
+        assert Settings.from_dict(d).group_mods is False
+
+    def test_group_mods_roundtrip(self, sample_settings: Settings) -> None:
+        sample_settings.group_mods = True
+        assert Settings.from_json(sample_settings.to_json()).group_mods is True
 
     def test_roundtrip_json(self, sample_settings: Settings) -> None:
         restored = Settings.from_json(sample_settings.to_json())

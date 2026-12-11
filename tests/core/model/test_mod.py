@@ -27,6 +27,7 @@ class TestModSerialization:
             "version": "1.0.0.0",
             "icon_filename": "icon.dds",
             "is_map": False,
+            "categories": [],
         }
 
     def test_to_dict_excludes_icon_path(self, sample_mod: Mod) -> None:
@@ -127,3 +128,14 @@ class TestSanitizeModName:
 
     def test_preserves_extension(self) -> None:
         assert sanitize_mod_name("Bad Name.dat") == "BadName.dat"
+
+
+class TestCategoriesSerialization:
+    def test_categories_round_trip(self) -> None:
+        mod = Mod("FS25_A.zip", "A", "x", "1", "i.png", categories=["trailers", "lowloaders"])
+        assert Mod.from_json(mod.to_json()).categories == ["trailers", "lowloaders"]
+
+    def test_from_dict_without_categories_defaults_to_empty(self) -> None:
+        data = {"filename": "FS25_A.zip", "title": "A", "author": "x",
+                "version": "1", "icon_filename": "i.png"}
+        assert Mod.from_dict(data).categories == []

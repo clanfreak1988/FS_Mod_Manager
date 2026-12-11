@@ -47,6 +47,10 @@ class Mod:
     # New, no Java equivalent: True if modDesc.xml has a <maps> element,
     # i.e. this mod adds/replaces a map. Lets the GUI highlight map mods.
     is_map: bool = False
+    # New, no Java equivalent: <storeData><category> keys of the mod's store
+    # items (e.g. ["tractorsM"]), in store-item order, de-duplicated. Empty
+    # for script mods without store items. Drives the grouped list view.
+    categories: list[str] = field(default_factory=list)
     icon_path: Path | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -62,6 +66,7 @@ class Mod:
             "version": self.version,
             "icon_filename": self.icon_filename,
             "is_map": self.is_map,
+            "categories": list(self.categories),
         }
 
     def to_json(self) -> str:
@@ -76,6 +81,7 @@ class Mod:
             version=data["version"],
             icon_filename=data["icon_filename"],
             is_map=bool(data.get("is_map", False)),
+            categories=list(data.get("categories", [])),
         )
 
     @classmethod

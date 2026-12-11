@@ -252,8 +252,14 @@ class TestModListWidget:
         # Trigger icon load via DecorationRole
         from PySide6.QtCore import Qt
         idx = widget.list_model.index(0)
+        # The icon loads on a worker thread: the first lookup starts the load
+        # and returns None, the finished pixmap is served from the cache.
+        assert widget.list_model.data(idx, Qt.ItemDataRole.DecorationRole) is None
+        qtbot.waitUntil(
+            lambda: widget.list_model.data(idx, Qt.ItemDataRole.DecorationRole) is not None,
+            timeout=3000,
+        )
         pixmap = widget.list_model.data(idx, Qt.ItemDataRole.DecorationRole)
-        assert pixmap is not None
         assert not pixmap.isNull()
 
     def test_icon_loaded_when_png_declared_but_dds_shipped(self, qtbot, tmp_path) -> None:
@@ -269,8 +275,14 @@ class TestModListWidget:
 
         from PySide6.QtCore import Qt
         idx = widget.list_model.index(0)
+        # The icon loads on a worker thread: the first lookup starts the load
+        # and returns None, the finished pixmap is served from the cache.
+        assert widget.list_model.data(idx, Qt.ItemDataRole.DecorationRole) is None
+        qtbot.waitUntil(
+            lambda: widget.list_model.data(idx, Qt.ItemDataRole.DecorationRole) is not None,
+            timeout=3000,
+        )
         pixmap = widget.list_model.data(idx, Qt.ItemDataRole.DecorationRole)
-        assert pixmap is not None
         assert not pixmap.isNull()
 
     def test_map_mod_row_rendered_with_amber_background(self, qtbot) -> None:
@@ -418,3 +430,247 @@ class TestMainWindowSmoke:
             window.show()
         qtbot.waitExposed(window)
         assert window.isVisible()
+
+
+# ── grouped mode ──────────────────────────────────────────────────────────────
+
+from PySide6.QtCore import QModelIndex, QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+
+from fsmodmanager.gui.widgets.mod_list_widget import GroupHeader  # noqa: E402
+
+
+def _cat_mod(filename: str, title: str, *categories: str, is_map: bool = False) -> Mod:
+    return Mod(filename=filename, title=title, author="A", version="1",
+               icon_filename="icon.png", is_map=is_map, categories=list(categories))
+
+
+def _sample_mods() -> list[Mod]:
+    return [
+        _cat_mod("FS25_b.zip", "Beta Anhänger", "trailers"),
+        _cat_mod("FS25_t2.zip", "zeta Traktor", "tractorsL"),
+        _cat_mod("FS25_t1.zip", "Alpha Traktor", "tractorsM"),
+        _cat_mod("FS25_s.zip", "Script"),
+        _cat_mod("FS25_m.zip", "Karte", is_map=True),
+    ]
+
+
+def _labels(model: ModListModel) -> list[str]:
+    return [model.index(r).data(Qt.ItemDataRole.DisplayRole) for r in range(model.rowCount())]
+
+
+class TestGroupedModel:
+    def test_groups_in_fixed_order_with_sorted_mods(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        assert _labels(model) == [
+            "Traktoren (2)", "Alpha Traktor", "zeta Traktor",
+            "Anhänger (1)", "Beta Anhänger",
+            "Karten (1)", "Karte",
+            "Skripte & Sonstiges (1)", "Script",
+        ]
+
+    def test_empty_groups_have_no_header(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods([_cat_mod("FS25_a.zip", "A", "trailers")], grouped=True)
+        assert _labels(model) == ["Anhänger (1)", "A"]
+
+    def test_flat_mode_keeps_given_order(self, qtbot) -> None:
+        model = ModListModel()
+        mods = _sample_mods()
+        model.set_mods(mods)
+        assert [model.mod_at(model.index(r)) for r in range(model.rowCount())] == mods
+
+    def test_header_row_is_not_a_mod_and_not_draggable(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        header = model.index(0)
+        assert model.mod_at(header) is None
+        assert isinstance(model.header_at(header), GroupHeader)
+        assert not (model.flags(header) & Qt.ItemFlag.ItemIsDragEnabled)
+        assert model.mod_at(model.index(1)) is not None
+
+    def test_mime_data_skips_headers(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        mime = model.mimeData([model.index(0), model.index(1)])
+        assert bytes(mime.data("application/x-fsmod-filenames")).decode() == "FS25_t1.zip"
+
+    def test_toggle_collapses_and_expands_in_place(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        model.toggle_group("tractors")
+        assert _labels(model)[:2] == ["Traktoren (2)", "Anhänger (1)"]
+        assert model.header_at(model.index(0)).collapsed is True
+        assert model.mods() == _sample_mods()           # nothing is lost, only hidden
+        model.toggle_group("tractors")
+        assert _labels(model)[:3] == ["Traktoren (2)", "Alpha Traktor", "zeta Traktor"]
+        assert model.header_at(model.index(0)).collapsed is False
+
+    def test_toggle_emits_row_signals_not_a_reset(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        with qtbot.waitSignal(model.rowsRemoved, timeout=1000):
+            model.toggle_group("tractors")
+        with qtbot.waitSignal(model.rowsInserted, timeout=1000):
+            model.toggle_group("tractors")
+
+    def test_collapsed_state_survives_set_mods(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        model.toggle_group("tractors")
+        model.set_mods(_sample_mods(), grouped=True)
+        assert _labels(model)[:2] == ["Traktoren (2)", "Anhänger (1)"]
+
+    def test_expand_all_ignores_collapsed_set(self, qtbot) -> None:
+        model = ModListModel()
+        model.set_mods(_sample_mods(), grouped=True)
+        model.toggle_group("tractors")
+        model.set_mods(_sample_mods(), grouped=True, expand_all=True)
+        assert "Alpha Traktor" in _labels(model)
+        model.toggle_group("tractors")                  # no-op while expanded by filter
+        assert "Alpha Traktor" in _labels(model)
+        model.set_mods(_sample_mods(), grouped=True)    # back to the user's choice
+        assert "Alpha Traktor" not in _labels(model)
+
+
+class TestGroupedWidget:
+    def test_click_on_header_toggles_group(self, qtbot) -> None:
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.resize(500, 600)
+        widget.show()
+        widget.set_grouped(True)
+        widget.set_mods(_sample_mods())
+        model = widget.list_model
+        rect = widget.visualRect(model.index(0))
+        QTest.mouseClick(widget.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        assert model.header_at(model.index(0)).collapsed is True
+        assert model.rowCount() == 9 - 2   # 4 headers + 5 mods, minus the 2 hidden
+
+    def test_keyboard_toggles_header(self, qtbot) -> None:
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.set_grouped(True)
+        widget.set_mods(_sample_mods())
+        widget.setCurrentIndex(widget.list_model.index(0))
+        QTest.keyClick(widget, Qt.Key.Key_Left)         # collapse
+        assert widget.list_model.header_at(widget.list_model.index(0)).collapsed
+        QTest.keyClick(widget, Qt.Key.Key_Right)        # expand
+        assert not widget.list_model.header_at(widget.list_model.index(0)).collapsed
+
+    def test_selected_mods_ignores_selected_headers(self, qtbot) -> None:
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.set_grouped(True)
+        widget.set_mods(_sample_mods())
+        sel = widget.selectionModel()
+        for row in (0, 1):                              # header + first mod
+            sel.select(widget.list_model.index(row), sel.SelectionFlag.Select)
+        assert [m.filename for m in widget.selected_mods()] == ["FS25_t1.zip"]
+
+    def test_filter_expands_all_groups_and_counts_matches(self, qtbot) -> None:
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.set_grouped(True)
+        widget.set_mods(_sample_mods())
+        widget.list_model.toggle_group("tractors")
+        widget.set_filter("zeta")
+        assert _labels(widget.list_model) == ["Traktoren (1)", "zeta Traktor"]
+        widget.set_filter("")
+        assert _labels(widget.list_model)[:2] == ["Traktoren (2)", "Anhänger (1)"]  # still collapsed
+
+    def test_switching_back_to_flat_restores_plain_list(self, qtbot) -> None:
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        mods = _sample_mods()
+        widget.set_mods(mods)
+        widget.set_grouped(True)
+        widget.set_grouped(False)
+        assert widget.list_model.rowCount() == len(mods)
+        assert widget.uniformItemSizes()
+
+
+class TestAsyncIcons:
+    def test_first_lookup_does_not_block_and_marks_pending(self, qtbot, tmp_path) -> None:
+        from fsmodmanager.gui.widgets.mod_list_widget import _ICON_PENDING_ROLE
+
+        _make_zip(tmp_path, "FS25_Test.zip", "Test Mod")
+        model = ModListModel()
+        model.set_collection_dir(tmp_path)
+        model.set_mods([_mod("FS25_Test.zip")])
+        idx = model.index(0)
+        assert model.data(idx, Qt.ItemDataRole.DecorationRole) is None
+        assert model.data(idx, _ICON_PENDING_ROLE) is True
+        qtbot.waitUntil(lambda: model.data(idx, _ICON_PENDING_ROLE) is False, timeout=3000)
+
+    def test_row_is_repainted_when_icon_arrives(self, qtbot, tmp_path) -> None:
+        _make_zip(tmp_path, "FS25_Test.zip", "Test Mod")
+        model = ModListModel()
+        model.set_collection_dir(tmp_path)
+        model.set_mods([_mod("FS25_Test.zip")])
+        with qtbot.waitSignal(model.dataChanged, timeout=3000):
+            model.data(model.index(0), Qt.ItemDataRole.DecorationRole)
+
+    def test_missing_icon_ends_as_not_pending_without_pixmap(self, qtbot, tmp_path) -> None:
+        from fsmodmanager.gui.widgets.mod_list_widget import _ICON_PENDING_ROLE
+
+        model = ModListModel()
+        model.set_collection_dir(tmp_path)               # ZIP does not exist
+        model.set_mods([_mod("FS25_Gone.zip")])
+        idx = model.index(0)
+        model.data(idx, Qt.ItemDataRole.DecorationRole)
+        qtbot.waitUntil(lambda: model.data(idx, _ICON_PENDING_ROLE) is False, timeout=3000)
+        assert model.data(idx, Qt.ItemDataRole.DecorationRole) is None
+
+    def test_result_for_old_collection_folder_is_dropped(self, qtbot, tmp_path) -> None:
+        old, new = tmp_path / "old", tmp_path / "new"
+        old.mkdir(); new.mkdir()
+        _make_zip(old, "FS25_Test.zip", "Test Mod")
+        model = ModListModel()
+        model.set_collection_dir(old)
+        model.set_mods([_mod("FS25_Test.zip")])
+        model.data(model.index(0), Qt.ItemDataRole.DecorationRole)
+        model.set_collection_dir(new)                    # switched while loading
+        qtbot.wait(300)
+        assert model._icon_cache == {}
+
+
+class TestRapidHeaderClicks:
+    @staticmethod
+    def _send(widget: ModListWidget, event_type, pos) -> None:
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication
+
+        pressed = event_type != QEvent.Type.MouseButtonRelease
+        event = QMouseEvent(
+            event_type, QPointF(pos), QPointF(widget.viewport().mapToGlobal(pos)),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton if pressed else Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(widget.viewport(), event)
+
+    def test_second_quick_click_still_toggles(self, qtbot) -> None:
+        """A window system reports two quick clicks as press, release,
+        double-click, release - and Qt emits no clicked() for the second one,
+        only doubleClicked(). Both clicks must toggle the group."""
+        from PySide6.QtCore import QEvent
+
+        widget = ModListWidget()
+        qtbot.addWidget(widget)
+        widget.resize(500, 600)
+        widget.show()
+        widget.set_grouped(True)
+        widget.set_mods(_sample_mods())
+        model = widget.list_model
+        pos = widget.visualRect(model.index(0)).center()
+        for event_type in (
+            QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+            QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease,
+        ):
+            self._send(widget, event_type, pos)
+        # collapsed by the first click, expanded again by the second
+        assert model.header_at(model.index(0)).collapsed is False
+        assert model.rowCount() == 9
